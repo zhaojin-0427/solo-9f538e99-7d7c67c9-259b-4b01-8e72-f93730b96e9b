@@ -64,6 +64,38 @@ CREATE TABLE IF NOT EXISTS usage_record (
     at_min             INTEGER NOT NULL
 );
 
+-- 借展交接状况单：draft 草稿 → signed 借出中 → returned 已归还
+-- 当前照片在草稿期可换（photo_version 递增）；签出时把当时的接收方、状况与
+-- 原片整体冻结进 signed_* 列，此后任何换照/修改都不再影响已签内容。
+CREATE TABLE IF NOT EXISTS loan_slip (
+    id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+    exhibit_id           INTEGER NOT NULL REFERENCES exhibit(id),
+    receiver             TEXT NOT NULL,          -- 接收方
+    condition_txt        TEXT NOT NULL,          -- 状况说明
+    status               TEXT NOT NULL DEFAULT 'draft'
+                         CHECK (status IN ('draft', 'signed', 'returned')),
+    -- 当前照片（photos 目录内文件名；草稿期可换）
+    photo_path           TEXT,
+    photo_sha256         TEXT,
+    photo_bytes          INTEGER,
+    photo_name           TEXT,                   -- 上传时的原始文件名
+    photo_mime           TEXT,
+    photo_version        INTEGER NOT NULL DEFAULT 0,
+    preview_photo_sha256 TEXT,                   -- 最近一次预览时看到的照片哈希
+    -- 签出时冻结的内容与当时的原片（不再被改写）
+    signed_receiver      TEXT,
+    signed_condition     TEXT,
+    signed_photo_path    TEXT,
+    signed_photo_sha256  TEXT,
+    signed_photo_bytes   INTEGER,
+    signed_photo_name    TEXT,
+    signed_photo_mime    TEXT,
+    signed_at_min        INTEGER,
+    created_at_min       INTEGER NOT NULL,
+    returned_at_min      INTEGER
+);
+
 CREATE INDEX IF NOT EXISTS idx_session_case ON light_session(case_id, auto_ended);
 CREATE INDEX IF NOT EXISTS idx_move_exhibit ON movement(exhibit_id, at_min);
 CREATE INDEX IF NOT EXISTS idx_usage_exhibit ON usage_record(exhibit_id);
+CREATE INDEX IF NOT EXISTS idx_loan_exhibit ON loan_slip(exhibit_id, status);

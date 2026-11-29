@@ -11,4 +11,5 @@ init_db(DB_PATH)
 app = create_app(DB_PATH)
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=8000, debug=True)
+    # threaded=True：一张照片慢传时，其他请求（移柜/签出）照常处理
+    app.run(host="0.0.0.0", port=8000, debug=True, threaded=True)

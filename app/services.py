@@ -1,14 +1,21 @@
-"""展灯管理核心业务规则。
+"""展灯管理与借展交接核心业务规则。
 
 时间单位：整数分钟。所有写库动作在单个函数内整体提交。
 设计要点：
 - 亮灯期间不逐分钟记账，熄灯时按整段区间、以集合方式给当时在柜的展品记一笔；
 - 快进只结算“已到期”的展柜，不逐分钟推进，也不逐件读写展品；
-- 更正只追加补差记录，原亮灯区间与原账都保留。
+- 更正只追加补差记录，原亮灯区间与原账都保留；
+- 借展交接单：照片流式落盘期间不占数据库锁，落盘完成后才开
+  BEGIN IMMEDIATE 短事务做校验与更新，因此一张慢传的照片不阻塞
+  其他馆员移柜或签出已备好的单。
 """
 from __future__ import annotations
 
+import hashlib
+import os
+import shutil
 import sqlite3
+import uuid
 
 
 class ServiceError(Exception):
@@ -277,10 +284,19 @@ def create_exhibit(conn: sqlite3.Connection, name: str,
 
 def move_exhibit(conn: sqlite3.Connection, exhibit_id: int,
                  target_case_id: int | None) -> None:
-    """把展品移入展柜或移出（target_case_id=None）。移柜不改写历史灯账。"""
+    """把展品移入展柜或移出（target_case_id=None）。移柜不改写历史灯账。
+
+    借出中（存在已签出未归还的交接单）的展品拒绝入柜，
+    须凭该单登记归还后才放行。
+    """
     exhibit = _get_exhibit(conn, exhibit_id)
     if target_case_id is not None:
         _get_case(conn, target_case_id)
+        loan = active_loan(conn, exhibit_id)
+        if loan is not None:
+            raise ServiceError(
+                f"展品借出中（交接单 #{loan['id']}），凭该单登记归还后才能入柜"
+            )
     if exhibit["case_id"] == target_case_id:
         raise ServiceError("展品已在该位置，无需移动")
     t = now(conn)
@@ -541,3 +557,384 @@ def session_usages(conn: sqlite3.Connection, session_id: int) -> list[sqlite3.Ro
         """,
         (session_id,),
     ).fetchall()
+
+
+# =====================================================================
+# 借展交接状况单
+#
+# 状态机：draft（草稿，可改内容/换照）→ signed（借出中，内容与原片冻结）
+#         → returned（已归还，冻结内容保留可查）。
+# 并发约定：上传流式落盘（可能很慢）时不持有任何数据库事务；落盘完成后
+# 才进入 BEGIN IMMEDIATE 短事务复检状态并更新行，因此慢传不阻塞他人。
+# =====================================================================
+
+MAX_PHOTO_BYTES = 64 * 1024 * 1024          # 照片上限 64 MiB
+_CHUNK = 1024 * 1024                        # 流式读写分块 1 MiB
+
+
+def _begin_immediate(conn: sqlite3.Connection) -> None:
+    """进入立即写事务：后续读到的行在事务提交前不会被他人改动。"""
+    conn.execute("BEGIN IMMEDIATE")
+
+
+def _get_slip(conn: sqlite3.Connection, slip_id: int) -> sqlite3.Row:
+    row = conn.execute(
+        "SELECT * FROM loan_slip WHERE id = ?", (slip_id,)
+    ).fetchone()
+    if row is None:
+        raise ServiceError("交接单不存在")
+    return row
+
+
+def active_loan(conn: sqlite3.Connection,
+                exhibit_id: int) -> sqlite3.Row | None:
+    """展品当前有效的借出单（已签出未归还）；没有则 None。"""
+    return conn.execute(
+        "SELECT * FROM loan_slip WHERE exhibit_id = ? AND status = 'signed'",
+        (exhibit_id,),
+    ).fetchone()
+
+
+def _ensure_dir(photos_dir: str) -> None:
+    os.makedirs(photos_dir, exist_ok=True)
+
+
+def _save_upload(stream, photos_dir: str) -> tuple[str, str, int]:
+    """把上传流分块写入临时文件，边写边算 SHA-256；超上限即中止并清理。
+
+    全程不触碰数据库（慢传阶段不占锁）。返回 (临时路径, 哈希, 字节数)。
+    任何失败都保证不留下残件，也不会动到上一张完整照片。
+    """
+    tmp_path = os.path.join(photos_dir, f"up_{uuid.uuid4().hex}.part")
+    sha = hashlib.sha256()
+    nbytes = 0
+    try:
+        with open(tmp_path, "wb") as f:
+            while True:
+                chunk = stream.read(_CHUNK)
+                if not chunk:
+                    break
+                nbytes += len(chunk)
+                if nbytes > MAX_PHOTO_BYTES:
+                    raise ServiceError("照片超过 64 MiB 上限，未保存")
+                sha.update(chunk)
+                f.write(chunk)
+            f.flush()
+            os.fsync(f.fileno())
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    if nbytes == 0:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise ServiceError("照片不能为空")
+    return tmp_path, sha.hexdigest(), nbytes
+
+
+def _publish(tmp_path: str, photos_dir: str) -> tuple[str, str]:
+    """把临时文件原子改名入库管文件名，返回 (文件名, 完整路径)。"""
+    name = f"p_{uuid.uuid4().hex}.bin"
+    path = os.path.join(photos_dir, name)
+    try:
+        os.replace(tmp_path, path)      # 同目录原子改名
+    except BaseException:
+        _drop_file(photos_dir, os.path.basename(tmp_path))
+        raise
+    return name, path
+
+
+def _freeze_photo(src_path: str, dst_path: str) -> None:
+    """签出时冻结当时的原片：优先硬链（同目录、原子、零拷贝），
+    个别文件系统不支持硬链时退化为分块拷贝（不整张读入内存）。"""
+    if os.path.exists(dst_path):
+        os.unlink(dst_path)             # 防御：同一单只会签出一次
+    try:
+        os.link(src_path, dst_path)
+        return
+    except OSError:
+        pass
+    with open(src_path, "rb") as r, open(dst_path, "wb") as w:
+        shutil.copyfileobj(r, w, _CHUNK)
+        w.flush()
+        os.fsync(w.fileno())
+
+
+def _drop_file(photos_dir: str, name: str | None) -> None:
+    """尽力删除照片文件；失败只留孤儿文件，不影响一致性。"""
+    if not name:
+        return
+    try:
+        os.unlink(os.path.join(photos_dir, name))
+    except OSError:
+        pass
+
+
+def create_slip(conn: sqlite3.Connection, photos_dir: str, exhibit_id: int,
+                receiver: str, condition_txt: str, stream,
+                orig_name: str, mime: str) -> int:
+    """给柜外展品开借展交接单：接收方 + 状况 + 一张照片（必传）。"""
+    exhibit = _get_exhibit(conn, exhibit_id)
+    receiver = (receiver or "").strip()
+    condition_txt = (condition_txt or "").strip()
+    if not receiver:
+        raise ServiceError("请填写接收方")
+    if not condition_txt:
+        raise ServiceError("请填写状况说明")
+    if exhibit["case_id"] is not None:
+        raise ServiceError("展品在柜，借展交接单只能给柜外展品开")
+    if stream is None:
+        raise ServiceError("请上传一张照片")
+    _ensure_dir(photos_dir)
+    # 先流式落盘（慢，不占库锁），再进短事务复检并建行
+    tmp_path, sha, nbytes = _save_upload(stream, photos_dir)
+    name, _path = _publish(tmp_path, photos_dir)
+    try:
+        _begin_immediate(conn)
+        row = conn.execute(
+            "SELECT case_id FROM exhibit WHERE id = ?", (exhibit_id,)
+        ).fetchone()
+        if row is None:
+            raise ServiceError("展品不存在")
+        if row["case_id"] is not None:
+            raise ServiceError("上传期间展品已入柜，开单取消")
+        t = now(conn)
+        cur = conn.execute(
+            """
+            INSERT INTO loan_slip
+                (exhibit_id, receiver, condition_txt, status,
+                 photo_path, photo_sha256, photo_bytes, photo_name, photo_mime,
+                 photo_version, created_at_min)
+            VALUES (?, ?, ?, 'draft', ?, ?, ?, ?, ?, 1, ?)
+            """,
+            (exhibit_id, receiver, condition_txt, name, sha, nbytes,
+             orig_name, mime, t),
+        )
+        conn.commit()
+        return int(cur.lastrowid)
+    except BaseException:
+        conn.rollback()
+        _drop_file(photos_dir, name)
+        raise
+
+
+def update_slip(conn: sqlite3.Connection, slip_id: int,
+                receiver: str, condition_txt: str) -> None:
+    """修改草稿单的接收方/状况；已签出的单不可再改。"""
+    _get_slip(conn, slip_id)
+    receiver = (receiver or "").strip()
+    condition_txt = (condition_txt or "").strip()
+    if not receiver:
+        raise ServiceError("请填写接收方")
+    if not condition_txt:
+        raise ServiceError("请填写状况说明")
+    cur = conn.execute(
+        "UPDATE loan_slip SET receiver = ?, condition_txt = ? "
+        "WHERE id = ? AND status = 'draft'",
+        (receiver, condition_txt, slip_id),
+    )
+    conn.commit()
+    if cur.rowcount == 0:
+        raise ServiceError("单据已签出，不能再修改")
+
+
+def replace_photo(conn: sqlite3.Connection, photos_dir: str, slip_id: int,
+                  stream, orig_name: str, mime: str) -> None:
+    """换照：新照片完整落盘并提交后才替换指针；失败保留上一张完整照片。
+
+    迟到的换照（上传完成后单据已签出）会被拒绝并清理新文件，
+    已签出的单不会被改动。
+    """
+    if stream is None:
+        raise ServiceError("请选择要上传的照片")
+    slip = _get_slip(conn, slip_id)
+    if slip["status"] != "draft":
+        raise ServiceError("单据已签出，不能再换照")
+    _ensure_dir(photos_dir)
+    tmp_path, sha, nbytes = _save_upload(stream, photos_dir)   # 慢传不占锁
+    name, _path = _publish(tmp_path, photos_dir)
+    old_name = None
+    try:
+        _begin_immediate(conn)
+        row = conn.execute(
+            "SELECT status, photo_path FROM loan_slip WHERE id = ?", (slip_id,)
+        ).fetchone()
+        if row is None:
+            raise ServiceError("交接单不存在")
+        if row["status"] != "draft":
+            raise ServiceError("单据已签出，迟到的换照无效")
+        old_name = row["photo_path"]
+        conn.execute(
+            """
+            UPDATE loan_slip
+               SET photo_path = ?, photo_sha256 = ?, photo_bytes = ?,
+                   photo_name = ?, photo_mime = ?,
+                   photo_version = photo_version + 1
+             WHERE id = ?
+            """,
+            (name, sha, nbytes, orig_name, mime, slip_id),
+        )
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        _drop_file(photos_dir, name)
+        raise
+    # 提交成功后再删旧文件；删失败只留孤儿文件，不影响一致性
+    if old_name != name:
+        _drop_file(photos_dir, old_name)
+
+
+def preview_slip(conn: sqlite3.Connection, slip_id: int) -> None:
+    """确认预览：把当前照片哈希记为预览基准，供签出时比对“照片已换”。"""
+    _get_slip(conn, slip_id)
+    cur = conn.execute(
+        "UPDATE loan_slip SET preview_photo_sha256 = photo_sha256 "
+        "WHERE id = ? AND status = 'draft' AND photo_sha256 IS NOT NULL",
+        (slip_id,),
+    )
+    conn.commit()
+    if cur.rowcount == 0:
+        raise ServiceError("单据不在草稿状态或缺少照片，无法预览")
+
+
+def sign_slip(conn: sqlite3.Connection, photos_dir: str, slip_id: int) -> None:
+    """签出：在一个短事务内完成全部校验并冻结内容与原片。
+
+    拒绝情形：未预览、预览后照片已换、展品已入柜、展品仍在借出。
+    """
+    _begin_immediate(conn)
+    try:
+        slip = conn.execute(
+            "SELECT * FROM loan_slip WHERE id = ?", (slip_id,)
+        ).fetchone()
+        if slip is None:
+            raise ServiceError("交接单不存在")
+        if slip["status"] != "draft":
+            raise ServiceError("单据已签出或已归还")
+        if not slip["photo_sha256"]:
+            raise ServiceError("单据缺照片，不能签出")
+        if slip["preview_photo_sha256"] is None:
+            raise ServiceError("请先预览完整单据再签出")
+        if slip["preview_photo_sha256"] != slip["photo_sha256"]:
+            raise ServiceError("照片已换，请重新预览后再签出")
+        exhibit = conn.execute(
+            "SELECT * FROM exhibit WHERE id = ?", (slip["exhibit_id"],)
+        ).fetchone()
+        if exhibit["case_id"] is not None:
+            raise ServiceError("展品已入柜，拒绝签出")
+        other = conn.execute(
+            "SELECT id FROM loan_slip "
+            "WHERE exhibit_id = ? AND status = 'signed' AND id <> ?",
+            (slip["exhibit_id"], slip_id),
+        ).fetchone()
+        if other is not None:
+            raise ServiceError(
+                f"展品仍在借出中（交接单 #{other['id']}），拒绝签出"
+            )
+        # 冻结当时的原片（与行更新同一事务；失败整体回滚）
+        signed_name = f"signed_{slip_id}.bin"
+        src = os.path.join(photos_dir, slip["photo_path"])
+        dst = os.path.join(photos_dir, signed_name)
+        try:
+            _freeze_photo(src, dst)
+        except OSError:
+            _drop_file(photos_dir, signed_name)
+            raise ServiceError("照片文件缺失，无法签出")
+        t = now(conn)
+        conn.execute(
+            """
+            UPDATE loan_slip
+               SET status = 'signed',
+                   signed_receiver = receiver,
+                   signed_condition = condition_txt,
+                   signed_photo_path = ?, signed_photo_sha256 = photo_sha256,
+                   signed_photo_bytes = photo_bytes,
+                   signed_photo_name = photo_name,
+                   signed_photo_mime = photo_mime,
+                   signed_at_min = ?
+             WHERE id = ?
+            """,
+            (signed_name, t, slip_id),
+        )
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+
+
+def return_slip(conn: sqlite3.Connection, slip_id: int) -> None:
+    """凭单登记归还：只认“已签出未归还”的该单本身。
+
+    重报旧单（已归还的单）直接拒绝，不会解除展品后来新的借出。
+    """
+    _begin_immediate(conn)
+    try:
+        slip = conn.execute(
+            "SELECT status FROM loan_slip WHERE id = ?", (slip_id,)
+        ).fetchone()
+        if slip is None:
+            raise ServiceError("交接单不存在")
+        if slip["status"] == "draft":
+            raise ServiceError("单据尚未签出，不能登记归还")
+        if slip["status"] == "returned":
+            raise ServiceError("该单已登记过归还；重报旧单不能解除后来的借出")
+        conn.execute(
+            "UPDATE loan_slip SET status = 'returned', returned_at_min = ? "
+            "WHERE id = ?",
+            (now(conn), slip_id),
+        )
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+
+
+def get_slip_detail(conn: sqlite3.Connection, slip_id: int) -> dict:
+    """单号查询：单据 + 展品 + 预览/借出状态，供详情页与下载路由使用。"""
+    slip = _get_slip(conn, slip_id)
+    exhibit = _get_exhibit(conn, slip["exhibit_id"])
+    active = active_loan(conn, slip["exhibit_id"])
+    preview_ok = (
+        slip["status"] == "draft"
+        and slip["preview_photo_sha256"] is not None
+        and slip["preview_photo_sha256"] == slip["photo_sha256"]
+    )
+    photo_changed = (
+        slip["status"] == "draft"
+        and slip["preview_photo_sha256"] is not None
+        and slip["preview_photo_sha256"] != slip["photo_sha256"]
+    )
+    return {
+        "slip": slip,
+        "exhibit": exhibit,
+        "active_loan": active,
+        "preview_ok": preview_ok,
+        "photo_changed": photo_changed,
+    }
+
+
+def loan_board(conn: sqlite3.Connection) -> dict:
+    """借展页数据：柜外展品（供开单）与全部交接单（新→旧）。"""
+    out_exhibits = conn.execute(
+        """
+        SELECT e.*,
+               (SELECT COUNT(*) FROM loan_slip s
+                 WHERE s.exhibit_id = e.id AND s.status = 'signed') AS on_loan
+          FROM exhibit e
+         WHERE e.case_id IS NULL
+         ORDER BY e.id
+        """
+    ).fetchall()
+    slips = conn.execute(
+        """
+        SELECT s.*, e.name AS exhibit_name
+          FROM loan_slip s
+          JOIN exhibit e ON e.id = s.exhibit_id
+         ORDER BY s.id DESC
+        """
+    ).fetchall()
+    return {"out_exhibits": out_exhibits, "slips": slips}

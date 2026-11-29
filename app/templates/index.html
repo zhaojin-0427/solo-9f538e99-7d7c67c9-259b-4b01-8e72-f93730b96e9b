@@ -12,6 +12,7 @@
     header { background:#243447; color:#fff; padding:14px 24px; display:flex;
              align-items:baseline; gap:18px; flex-wrap:wrap; }
     header h1 { font-size:20px; margin:0; }
+    header a { color:#bcd0ea; font-size:14px; }
     main { max-width:1100px; margin:20px auto; padding:0 16px; display:grid; gap:18px; }
     section { background:#fff; border:1px solid var(--line); border-radius:8px; padding:16px 18px; }
     h2 { font-size:16px; margin:0 0 12px; }
@@ -47,6 +48,7 @@
     <input type="number" name="minutes" min="1" placeholder="快进分钟数" required>
     <button type="submit">快进时钟</button>
   </form>
+  <a href="{{ url_for('main.loans') }}">借展交接单</a>
 </header>
 <main>
   {% with messages = get_flashed_messages(with_categories=true) %}

@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>交接单 #{{ slip.id }}</title>
+  <style>
+    :root { --line:#d9d9d9; --bg:#f6f5f1; --ink:#222; --red:#b3261e; --green:#1e6f43; }
+    * { box-sizing: border-box; }
+    body { margin:0; font-family: "Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif;
+           background:var(--bg); color:var(--ink); line-height:1.5; }
+    header { background:#243447; color:#fff; padding:14px 24px; display:flex;
+             align-items:baseline; gap:18px; flex-wrap:wrap; }
+    header h1 { font-size:20px; margin:0; }
+    header a { color:#bcd0ea; font-size:14px; }
+    main { max-width:1100px; margin:20px auto; padding:0 16px; display:grid; gap:18px; }
+    section { background:#fff; border:1px solid var(--line); border-radius:8px; padding:16px 18px; }
+    h2 { font-size:16px; margin:0 0 12px; }
+    dl { display:grid; grid-template-columns:120px 1fr; gap:6px 12px; margin:0; font-size:14px; }
+    dt { color:#555; font-weight:600; }
+    dd { margin:0; }
+    form { display:inline-flex; gap:6px; align-items:center; flex-wrap:wrap; }
+    input, select, textarea { padding:5px 8px; border:1px solid #bbb; border-radius:5px;
+             font-size:13px; font-family:inherit; }
+    button { padding:5px 12px; border:0; border-radius:5px; background:#243447; color:#fff;
+             cursor:pointer; font-size:13px; }
+    button.warn { background:#8a4b1d; }
+    button.go { background:#1e6f43; }
+    .flash { padding:9px 14px; border-radius:6px; margin-bottom:10px; font-size:14px; }
+    .flash.ok { background:#e6f4ea; color:var(--green); }
+    .flash.err { background:#fce8e6; color:var(--red); }
+    .muted { color:#777; font-size:13px; }
+    .warn-text { color:var(--red); font-size:13px; }
+    .ok-text { color:var(--green); font-size:13px; }
+    .pill { display:inline-block; padding:1px 8px; border-radius:10px; font-size:12px; }
+    .pill.draft { background:#fff4e0; color:#8a4b1d; }
+    .pill.signed { background:#e6f4ea; color:var(--green); }
+    .pill.returned { background:#eee; color:#555; }
+    code { background:#f0f0f0; padding:1px 5px; border-radius:4px; word-break:break-all; }
+    .photo { max-width:360px; max-height:280px; border:1px solid var(--line);
+             border-radius:6px; display:block; }
+    .row { display:flex; gap:24px; flex-wrap:wrap; align-items:flex-start; }
+    .col { flex:1 1 320px; }
+  </style>
+</head>
+<body>
+<header>
+  <h1>交接单 #{{ slip.id }}</h1>
+  {% if slip.status == 'draft' %}<span class="pill draft">草稿</span>
+  {% elif slip.status == 'signed' %}<span class="pill signed">借出中</span>
+  {% else %}<span class="pill returned">已归还</span>{% endif %}
+  <a href="{{ url_for('main.loans') }}">返回交接单列表</a>
+  <a href="{{ url_for('main.index') }}">展灯管理</a>
+</header>
+<main>
+  {% with messages = get_flashed_messages(with_categories=true) %}
+    {% for category, msg in messages %}
+      <div class="flash {{ category }}">{{ msg }}</div>
+    {% endfor %}
+  {% endwith %}
+
+  <section>
+    <h2>展品</h2>
+    <dl>
+      <dt>展品</dt><dd>{{ exhibit.name }}（#{{ exhibit.id }}）</dd>
+      <dt>位置</dt>
+      <dd>
+        {% if exhibit.case_id %}<span class="warn-text">已入柜（柜 #{{ exhibit.case_id }}）</span>
+        {% else %}柜外{% endif %}
+        {% if active_loan %} · <span class="warn-text">借出中：单 #{{ active_loan.id }}</span>{% endif %}
+      </dd>
+    </dl>
+  </section>
+
+  <section>
+    <h2>{% if slip.status == 'draft' %}单据预览（草稿，可修改）{% else %}签出内容（已冻结）{% endif %}</h2>
+    <div class="row">
+      <div class="col">
+        <dl>
+          <dt>接收方</dt><dd>{{ slip.signed_receiver or slip.receiver }}</dd>
+          <dt>状况说明</dt><dd>{{ slip.signed_condition or slip.condition_txt }}</dd>
+          {% if slip.status == 'draft' %}
+            <dt>照片</dt>
+            <dd class="muted">版本 v{{ slip.photo_version }} ·
+              {{ (slip.photo_bytes / 1024) | round(1) }} KiB ·
+              {{ slip.photo_name }}<br>SHA-256 <code>{{ slip.photo_sha256 }}</code></dd>
+          {% else %}
+            <dt>签出原片</dt>
+            <dd class="muted">{{ slip.signed_photo_name }} ·
+              {{ (slip.signed_photo_bytes / 1024) | round(1) }} KiB<br>
+              SHA-256 <code>{{ slip.signed_photo_sha256 }}</code><br>
+              <a href="{{ url_for('main.loan_signed_photo', slip_id=slip.id) }}">下载当时的原片</a>
+            </dd>
+            <dt>签出时刻</dt><dd>{{ slip.signed_at_min }} 分钟</dd>
+            {% if slip.status == 'returned' %}
+              <dt>归还时刻</dt><dd>{{ slip.returned_at_min }} 分钟</dd>
+            {% endif %}
+          {% endif %}
+        </dl>
+      </div>
+      <div class="col">
+        {% if slip.photo_sha256 and slip.photo_mime and slip.photo_mime.startswith('image/') %}
+          <img class="photo" src="{{ url_for('main.loan_photo', slip_id=slip.id) }}" alt="状况照片">
+        {% elif slip.photo_sha256 %}
+          <p class="muted">照片为 {{ slip.photo_mime or '未知类型' }}，不在页面内联显示。</p>
+        {% endif %}
+      </div>
+    </div>
+  </section>
+
+  {% if slip.status == 'draft' %}
+  <section>
+    <h2>草稿操作</h2>
+    <form method="post" action="{{ url_for('main.edit_loan', slip_id=slip.id) }}">
+      <input type="text" name="receiver" value="{{ slip.receiver }}" placeholder="接收方" required>
+      <input type="text" name="condition" value="{{ slip.condition_txt }}" placeholder="状况说明"
+             required style="width:240px">
+      <button type="submit">保存修改</button>
+    </form>
+    <form method="post" action="{{ url_for('main.replace_photo', slip_id=slip.id) }}"
+          enctype="multipart/form-data" style="margin-top:8px">
+      <input type="file" name="photo" accept="image/*" required>
+      <button type="submit">换照（上限 64 MiB）</button>
+    </form>
+    <hr style="border:0; border-top:1px solid #eee; margin:12px 0">
+    {% if preview_ok %}
+      <p class="ok-text">已预览完整单据，照片未变，可以签出。</p>
+    {% elif photo_changed %}
+      <p class="warn-text">预览后照片已更换，请重新预览后再签出。</p>
+    {% else %}
+      <p class="muted">请先预览完整单据（确认接收方、状况与当前照片），再签出。</p>
+    {% endif %}
+    {% if exhibit.case_id %}
+      <p class="warn-text">展品已入柜，签出将被拒绝；请先移出展柜。</p>
+    {% endif %}
+    {% if active_loan %}
+      <p class="warn-text">展品仍在借出中（单 #{{ active_loan.id }}），归还前本单不能签出。</p>
+    {% endif %}
+    <form method="post" action="{{ url_for('main.preview_loan', slip_id=slip.id) }}">
+      <button type="submit">确认预览</button>
+    </form>
+    <form method="post" action="{{ url_for('main.sign_loan', slip_id=slip.id) }}"
+          style="margin-left:6px">
+      <button class="go" type="submit">签出（冻结内容与原片）</button>
+    </form>
+  </section>
+  {% elif slip.status == 'signed' %}
+  <section>
+    <h2>归还</h2>
+    <p class="muted">借出期间该展品不能入柜；凭本单登记归还后放行。</p>
+    <form method="post" action="{{ url_for('main.return_loan', slip_id=slip.id) }}">
+      <button class="warn" type="submit">凭本单登记归还</button>
+    </form>
+  </section>
+  {% endif %}
+</main>
+</body>
+</html>

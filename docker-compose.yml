@@ -8,6 +8,7 @@ services:
       - gallery-data:/data
     environment:
       DATABASE_PATH: /data/gallery.db
+      PHOTOS_DIR: /data/photos
       SECRET_KEY: change-me-in-production
     restart: unless-stopped
 
